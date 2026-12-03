@@ -14,19 +14,20 @@
 <section class="tab-pane active" id="camera"><div class="group"><h3>Image</h3><div class="row"><label for="resolution">Resolution</label><select id="resolution"><option value="720p">720p</option><option value="1440p">1440p</option></select><label for="previewFps">Preview rate</label><select id="previewFps"><option value="1">1 fps</option><option value="2">2 fps</option><option value="5">5 fps</option></select></div></div>
 <div class="group"><h3>Capture</h3><div class="row"><button id="capture">Take photo</button><button id="downloadFrame" class="secondary" type="button" disabled>Download preview</button></div></div>
 <div class="group"><h3>Video recording</h3><div class="row"><label><input id="audio" type="checkbox"> Record sound</label></div><button id="record">● Start recording</button><p class="muted">Sound recording is off by default.</p></div>
-<div class="group"><h3>Status</h3><div id="status" class="status-grid"><span>Loading…</span></div></div></section>
+<div class="group" id="errorBanner" role="alert" hidden><strong>Notice</strong><p id="errorText"></p><button id="dismissError" class="secondary" type="button">Dismiss</button></div><div class="group"><h3>Status</h3><div id="status" class="status-grid"><span>Loading…</span></div></div></section>
 <section class="tab-pane" id="recordings"><h3>Saved recordings</h3><ul id="files"></ul></section></aside></main>
 <script>
 const $=id=>document.getElementById(id);
-let busy=false,previewGeneration=0,previewRetryAt=0,previewBackoff=1000;
+let busy=false,recoveryRequired=false,previewGeneration=0,previewRetryAt=0,previewBackoff=1000;
 let previewInFlight=false,previewImage=null,previewTimer=null,previewReady=false;
-let refreshInFlight=false,refreshQueued=false,previewLoop=null;
+let refreshInFlight=false,refreshQueued=false,previewLoop=null,operationCount=0,actionError="";
 function setPreviewLoop(fps){if(previewLoop!==null)clearInterval(previewLoop);previewLoop=setInterval(drawPreview,Math.max(200,Math.round(1000/fps)))}
-async function api(url,options){const r=await fetch(url,options);const t=await r.text();let v;try{v=JSON.parse(t)}catch{v=t}if(!r.ok)throw Error(typeof v==='string'?v:(v.error||r.statusText));return v}
+async function api(url,options){const operation=options&&options.method&&options.method!=='GET';if(operation)operationCount++;try{for(let attempt=0;;attempt++){const r=await fetch(url,options);const t=await r.text();let v;try{v=JSON.parse(t)}catch{v=t}if(r.status===409&&v&&v.error==='Camera is stopping; please retry shortly'&&attempt<35){await new Promise(resolve=>setTimeout(resolve,1000));continue}if(!r.ok)throw Error(typeof v==='string'?v:(v.error||r.statusText));if(operation)actionError='';return v}}finally{if(operation)operationCount--}}
+function showError(message){$('errorBanner').hidden=!message;$('errorText').textContent=message||''}
 function resetPreviewBackoff(){previewRetryAt=0;previewBackoff=1000}
 function cancelPreviewRequest(){previewGeneration++;if(previewTimer!==null){clearTimeout(previewTimer);previewTimer=null}if(previewImage!==null){previewImage.onload=null;previewImage.onerror=null;previewImage.src='';previewImage=null}previewInFlight=false}
 function drawPreview(){
-  if(document.hidden||busy||previewInFlight||Date.now()<previewRetryAt)return;
+  if(document.hidden||busy||recoveryRequired||operationCount||previewInFlight||Date.now()<previewRetryAt)return;
   const generation=previewGeneration,u='/api/preview.jpg?t='+Date.now(),im=new Image();
   previewInFlight=true;previewImage=im;
   const finish=()=>{if(previewImage===im){previewImage=null;previewInFlight=false;if(previewTimer!==null){clearTimeout(previewTimer);previewTimer=null}}};
@@ -41,25 +42,27 @@ async function refresh(){
   try{
     const s=await api('/api/status');
     const wasBusy=busy;
-    busy=!!(s.frame_capturing||s.state==='starting'||s.state==='recording'||s.state==='stopping');
+    recoveryRequired=!!s.recovery_required;busy=!!(s.frame_capturing||s.preview_stopping||s.state==='starting'||s.state==='recording'||s.state==='stopping');
+    showError((s.last_error&&s.last_error!=='recorder starting'?s.last_error:'')||actionError);
     if(busy&&!wasBusy)cancelPreviewRequest();
     const statusRows=[['State',s.state],['Recording',s.recording?'Yes':'No'],['Resolution',s.resolution],['Current file',s.current_file||'—'],['Duration',s.duration_ms?Math.round(s.duration_ms/1000)+' s':'—'],['Capturing',s.frame_capturing?'Yes':'No'],['Free space',(s.free_bytes/1073741824).toFixed(1)+' GiB'],['SoC temperature',s.soc_temperature_c==null?'—':s.soc_temperature_c.toFixed(1)+' °C']];
     if(s.last_error)statusRows.push(['Error',s.last_error]);
     $('status').replaceChildren(...statusRows.flatMap(([k,v])=>{const a=document.createElement('strong');a.textContent=k;const b=document.createElement('span');b.textContent=v;return [a,b]}));
-    $('state').textContent=s.state==='recording'?'Recording':s.state==='starting'?'Starting…':s.state==='stopping'?'Stopping…':s.frame_capturing?'Taking photo':s.state==='error'?'Error':'Ready';
+    $('state').textContent=recoveryRequired?'Recovery required':s.state==='recording'?'Recording':s.state==='starting'?'Starting…':s.state==='stopping'?'Stopping…':s.frame_capturing?'Taking photo':s.state==='error'?'Error':'Ready';
     $('state').className=s.recording?'recording':'';
     $('record').textContent=s.recording?'■ Stop recording':'● Start recording';
-    $('resolution').value=s.resolution;$('previewFps').value=s.preview_fps||1;$('resolution').disabled=busy;$('previewFps').disabled=busy;$('record').disabled=!!s.frame_capturing||s.state==='starting'||s.state==='stopping';$('capture').disabled=busy;$('resolutionLabel').textContent=s.resolution+', '+(s.preview_fps||1)+' fps';
-    if(busy){previewReady=false;$('downloadFrame').disabled=true;$('streamCanvas').width=0;$('streamCanvas').height=0;$('loading').hidden=false;$('loading').textContent='Camera is recording or capturing'}
+    $('resolution').value=s.resolution;$('previewFps').value=s.preview_fps||1;$('resolution').disabled=busy||recoveryRequired;$('previewFps').disabled=busy||recoveryRequired;$('record').disabled=recoveryRequired||!!s.frame_capturing||s.state==='starting'||s.state==='stopping';$('capture').disabled=busy||recoveryRequired;$('resolutionLabel').textContent=s.resolution+', '+(s.preview_fps||1)+' fps';
+    if(busy||recoveryRequired){previewReady=false;$('downloadFrame').disabled=true;$('streamCanvas').width=0;$('streamCanvas').height=0;$('loading').hidden=false;$('loading').textContent=recoveryRequired?'Camera recovery required':s.preview_stopping?'Stopping camera…':'Camera is recording or capturing'}
     const items=await api('/api/recordings');
     $('files').replaceChildren(...items.map(x=>{const li=document.createElement('li');const a=document.createElement('a');a.href='/recordings/'+encodeURIComponent(x.name);a.textContent=x.name;a.download=x.name;li.append(a,document.createTextNode(' · '+x.type+' · '+(x.size/1048576).toFixed(1)+' MiB'));const actions=document.createElement('div');actions.className='file-actions';const del=document.createElement('button');del.className='secondary';del.textContent='Delete';del.onclick=()=>deleteRecording(x.name);actions.append(del);li.append(actions);return li}));
-  }catch(e){$('state').textContent='Offline'}finally{refreshInFlight=false;if(refreshQueued){refreshQueued=false;refresh()}}
+  }catch(e){$('state').textContent='Unavailable';showError('Unable to update camera status: '+e.message)}finally{refreshInFlight=false;if(refreshQueued){refreshQueued=false;refresh()}}
 }
-async function deleteRecording(name){if(!confirm('Delete '+name+'?'))return;try{await api('/api/recordings/'+encodeURIComponent(name),{method:'DELETE'});refresh()}catch(e){alert(e.message)}}
-$('resolution').onchange=async e=>{cancelPreviewRequest();previewReady=false;$('downloadFrame').disabled=true;resetPreviewBackoff();try{await api('/api/resolution',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resolution:e.target.value})});$('streamCanvas').width=0;$('streamCanvas').height=0;$('loading').hidden=false;$('loading').textContent='Starting '+e.target.value+' preview…';drawPreview();refresh()}catch(err){alert(err.message);refresh()}};
-$('previewFps').onchange=async e=>{try{const fps=Number(e.target.value);await api('/api/preview-rate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fps})});setPreviewLoop(fps);refresh()}catch(err){alert(err.message);refresh()}};
-$('record').onclick=async()=>{try{const s=await api('/api/status');if(s.recording)await api('/api/record/stop',{method:'POST'});else await api('/api/record/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({audio:$('audio').checked})});refresh()}catch(e){alert(e.message)}};
-$('capture').onclick=async()=>{try{await api('/api/frame/capture',{method:'POST'});refresh()}catch(e){alert(e.message)}};
+async function deleteRecording(name){if(!confirm('Delete '+name+'?'))return;try{await api('/api/recordings/'+encodeURIComponent(name),{method:'DELETE'});refresh()}catch(e){actionError=e.message;showError(actionError);refresh()}}
+$('resolution').onchange=async e=>{cancelPreviewRequest();previewReady=false;$('downloadFrame').disabled=true;resetPreviewBackoff();try{await api('/api/resolution',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resolution:e.target.value})});$('streamCanvas').width=0;$('streamCanvas').height=0;$('loading').hidden=false;$('loading').textContent='Starting '+e.target.value+' preview…';drawPreview();refresh()}catch(err){actionError=err.message;showError(actionError);refresh()}};
+$('previewFps').onchange=async e=>{try{const fps=Number(e.target.value);await api('/api/preview-rate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fps})});setPreviewLoop(fps);refresh()}catch(err){actionError=err.message;showError(actionError);refresh()}};
+$('record').onclick=async()=>{try{const s=await api('/api/status');if(s.recording)await api('/api/record/stop',{method:'POST'});else await api('/api/record/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({audio:$('audio').checked})});refresh()}catch(e){actionError=e.message;showError(actionError);refresh()}};
+$('capture').onclick=async()=>{try{await api('/api/frame/capture',{method:'POST'});refresh()}catch(e){actionError=e.message;showError(actionError);refresh()}};
+$('dismissError').onclick=()=>{actionError='';refresh()};
 $('downloadFrame').onclick=()=>{if(!previewReady)return;const c=$('streamCanvas');c.toBlob(blob=>{if(!blob)return;const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='camera-preview.jpg';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)},'image/jpeg',.92)};
 document.querySelectorAll('.tab-btn').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab-btn,.tab-pane').forEach(x=>x.classList.remove('active'));b.classList.add('active');$(b.dataset.tab).classList.add('active');document.body.classList.toggle('recordings-active',b.dataset.tab==='recordings')});document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelPreviewRequest();else{resetPreviewBackoff();drawPreview()}});drawPreview();setPreviewLoop(1);refresh();setInterval(refresh,5000);
 </script></body></html>

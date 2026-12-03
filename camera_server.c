@@ -30,6 +30,9 @@
 #define LIBEXEC_DIR "/usr/libexec/wifi-camera"
 #define RECORDINGS_DIR APP_DIR "/recordings"
 #define PREVIEW_FILE APP_DIR "/preview.jpg"
+#ifndef CAMERA_DIRTY_FILE
+#define CAMERA_DIRTY_FILE "/run/wifi-camera-pipeline-dirty"
+#endif
 #define LOG_DIR "/var/log/wifi-camera"
 #define LED_TRIGGER_PATH "/sys/class/leds/led-user/trigger"
 #define LED_BRIGHTNESS_PATH "/sys/class/leds/led-user/brightness"
@@ -92,6 +95,16 @@ static pid_t g_preview_pid = -1;
 static time_t g_preview_last_request;
 static time_t g_preview_retry_after;
 static unsigned g_preview_fps = 1;
+static void set_last_error(const char *msg);
+static bool g_preview_stopping;
+static time_t g_preview_stop_started;
+static bool g_recovery_required;
+
+static void require_recovery(void)
+{
+	g_recovery_required = true;
+	set_last_error("Camera pipeline may be unsafe. Reboot the device before using the camera.");
+}
 
 static clip_state_t g_clip_state = CLIP_NONE;
 static pid_t g_clip_pid = -1;
@@ -436,25 +449,54 @@ static void terminate_child(pid_t *pid_ptr, const char *name, int timeout_ms)
 		name, timeout_ms);
 	if (kill(pid, SIGKILL) != 0 && errno != ESRCH)
 		log_msg("%s SIGKILL failed: %s", name, strerror(errno));
-	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-		;
-	*pid_ptr = -1;
+	/* Never block the server indefinitely on an uninterruptible child. */
+	if (waitpid(pid, &status, WNOHANG) == pid)
+		*pid_ptr = -1;
 }
 
 static void stop_preview(void)
 {
-	if (g_preview_pid <= 0)
+	if (g_preview_pid <= 0 || g_preview_stopping)
 		return;
-	/* Give camera-frame enough time to leave VI_GetChnFrame and run cleanup().
-	 * terminate_child still has a last-resort SIGKILL, but it is now outside
-	 * the normal teardown window and is logged as a media-pipeline failure. */
-	terminate_child(&g_preview_pid, "preview process", PREVIEW_STOP_TIMEOUT_MS);
+	g_preview_stopping = true;
+	g_preview_stop_started = time(NULL);
+	if (kill(g_preview_pid, SIGTERM) != 0 && errno != ESRCH) {
+		log_msg("preview SIGTERM failed: %s", strerror(errno));
+		require_recovery();
+	}
+}
+
+static void check_preview_stop(void)
+{
+	if (g_preview_pid > 0 && g_preview_stopping &&
+	    time(NULL) - g_preview_stop_started >= PREVIEW_STOP_TIMEOUT_MS / 1000) {
+		log_msg("preview cleanup timed out; device reboot required");
+		require_recovery();
+		kill(g_preview_pid, SIGKILL);
+		g_preview_stopping = false;
+	}
+}
+
+static int camera_ready_for_operation(void)
+{
+	if (g_recovery_required) {
+		require_recovery();
+		return 503;
+	}
+	stop_preview();
+	if (g_preview_pid > 0) {
+		set_last_error("Camera is stopping; please retry shortly.");
+		return 409;
+	}
+	return 200;
 }
 
 static int start_preview(void)
 {
 	char exe[PATH_MAX];
 	const char *resolution = g_mode_1440p ? "1440p" : "720p";
+	if (g_recovery_required || g_preview_stopping)
+		return -1;
 	if (g_preview_pid > 0)
 		return 0;
 	if (time(NULL) < g_preview_retry_after)
@@ -463,9 +505,17 @@ static int start_preview(void)
 	unlink(PREVIEW_FILE ".tmp");
 	find_executable(exe, sizeof(exe), SYSTEM_BIN_DIR "/camera-frame",
 		BIN_DIR "/camera_frame", "./camera_frame");
+	int marker = open(CAMERA_DIRTY_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+	if (marker < 0) {
+		set_last_error("Cannot track camera pipeline safety");
+		return -1;
+	}
+	close(marker);
 	g_preview_pid = fork();
 	if (g_preview_pid < 0) {
 		g_preview_pid = -1;
+		unlink(CAMERA_DIRTY_FILE);
+		set_last_error("Could not start camera preview");
 		g_preview_retry_after = time(NULL) + 5;
 		return -1;
 	}
@@ -593,8 +643,16 @@ static void poll_children(void)
 		} else if (pid == g_preview_pid) {
 			log_info("preview process stopped: pid=%ld status=%d", (long)pid, status);
 			g_preview_pid = -1;
-			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-				g_preview_retry_after = time(NULL) + 5;
+			g_preview_stopping = false;
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && !g_recovery_required) {
+				unlink(CAMERA_DIRTY_FILE);
+				if (strcmp(g_last_error, "Camera is stopping; please retry shortly.") == 0)
+					set_last_error("");
+			} else {
+				require_recovery();
+				unlink(PREVIEW_FILE);
+			}
+
 		} else {
 			untrack_file_child(pid);
 		}
@@ -654,7 +712,8 @@ static int start_recording(bool audio_enabled)
 	pid_t existing;
 
 	poll_children();
-	stop_preview();
+	int ready = camera_ready_for_operation();
+	if (ready != 200) return ready;
 	if (g_frame_pid > 0) {
 		set_last_error("frame capture active");
 		return 409;
@@ -732,7 +791,8 @@ static int capture_frame(void)
 	pid_t pid;
 
 	poll_children();
-	stop_preview();
+	int ready = camera_ready_for_operation();
+	if (ready != 200) return ready;
 	if (g_frame_pid > 0) {
 		set_last_error("frame capture active");
 		return 409;
@@ -1335,7 +1395,7 @@ static void json_escape(char *dst, size_t size, const char *src)
 
 static void reply_status(int fd)
 {
-	char body[2048];
+	char body[PATH_MAX * 2 + 1024];
 	char file[PATH_MAX * 2];
 	char err[512];
 	time_t now = time(NULL);
@@ -1353,7 +1413,8 @@ static void reply_status(int fd)
 		duration = (long)(end - g_started_at) * 1000L;
 	}
 	json_escape(file, sizeof(file), g_current_file);
-	json_escape(err, sizeof(err), g_last_error);
+	json_escape(err, sizeof(err), g_recovery_required ?
+		"Camera pipeline may be unsafe. Reboot the device before using the camera." : g_last_error);
 	have_soc_temperature = read_soc_temperature(&soc_temperature_c);
 	if (have_soc_temperature)
 		snprintf(temperature_json, sizeof(temperature_json), "%.1f", soc_temperature_c);
@@ -1362,12 +1423,12 @@ static void reply_status(int fd)
 	snprintf(body, sizeof(body),
 		"{\"state\":\"%s\",\"recording\":%s,\"resolution\":\"%s\",\"current_file\":\"%s\","
 		"\"duration_ms\":%ld,\"frame_capturing\":%s,\"preview_fps\":%u,\"free_bytes\":%llu,\"low_storage\":%s,"
-		"\"last_error\":\"%s\",\"soc_temperature_c\":%s}",
+		"\"last_error\":\"%s\",\"recovery_required\":%s,\"preview_stopping\":%s,\"soc_temperature_c\":%s}",
 		state_name(g_rec_state),
 		g_rec_state == REC_RECORDING ? "true" : "false",
 		g_mode_1440p ? "1440p" : "720p",
 		file, duration, g_frame_pid > 0 ? "true" : "false", g_preview_fps, (unsigned long long)free_bytes(),
-		low_storage() ? "true" : "false", err, temperature_json);
+		low_storage() ? "true" : "false", err, g_recovery_required ? "true" : "false", g_preview_stopping ? "true" : "false", temperature_json);
 	http_reply(fd, 200, "application/json", body);
 }
 
@@ -1519,7 +1580,8 @@ static int set_resolution(const char *body)
 	    (g_rec_state != REC_IDLE && g_rec_state != REC_ERROR))
 		return 409;
 	if (g_mode_1440p != mode_1440p) {
-		stop_preview();
+		int ready = camera_ready_for_operation();
+		if (ready != 200) return ready;
 		/* Discard the prior resolution's last frame before accepting new requests. */
 		unlink(PREVIEW_FILE);
 		unlink(PREVIEW_FILE ".tmp");
@@ -1543,7 +1605,8 @@ static int set_preview_fps(const char *body)
 	if ((unsigned)fps != g_preview_fps) {
 		if (g_rec_pid > 0 || g_frame_pid > 0 || g_rec_state != REC_IDLE)
 			return 409;
-		stop_preview();
+		int ready = camera_ready_for_operation();
+		if (ready != 200) return ready;
 		g_preview_fps = (unsigned)fps;
 		unlink(PREVIEW_FILE);
 		unlink(PREVIEW_FILE ".tmp");
@@ -2005,21 +2068,21 @@ static void handle_client(int fd)
 		reply_status(fd);
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/resolution") == 0) {
 		int rc = set_resolution(body);
-		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : "{\"ok\":false}");
+		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : (g_recovery_required ? "{\"error\":\"Camera pipeline may be unsafe; reboot the device\"}" : (g_preview_stopping ? "{\"error\":\"Camera is stopping; please retry shortly\"}" : "{\"error\":\"Camera operation failed; check status\"}")));
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/preview-rate") == 0) {
 		int rc = set_preview_fps(body);
-		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : "{\"ok\":false}");
+		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : (g_recovery_required ? "{\"error\":\"Camera pipeline may be unsafe; reboot the device\"}" : (g_preview_stopping ? "{\"error\":\"Camera is stopping; please retry shortly\"}" : "{\"error\":\"Camera operation failed; check status\"}")));
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/record/start") == 0) {
 		bool audio_enabled = false;
 		parse_json_bool(body, "audio", &audio_enabled);
 		int rc = start_recording(audio_enabled);
-		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : "{\"ok\":false}");
+		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : (g_recovery_required ? "{\"error\":\"Camera pipeline may be unsafe; reboot the device\"}" : (g_preview_stopping ? "{\"error\":\"Camera is stopping; please retry shortly\"}" : "{\"error\":\"Camera operation failed; check status\"}")));
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/record/stop") == 0) {
 		int rc = stop_recording();
-		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : "{\"ok\":false}");
+		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : (g_recovery_required ? "{\"error\":\"Camera pipeline may be unsafe; reboot the device\"}" : (g_preview_stopping ? "{\"error\":\"Camera is stopping; please retry shortly\"}" : "{\"error\":\"Camera operation failed; check status\"}")));
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/frame/capture") == 0) {
 		int rc = capture_frame();
-		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : "{\"ok\":false}");
+		http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : (g_recovery_required ? "{\"error\":\"Camera pipeline may be unsafe; reboot the device\"}" : (g_preview_stopping ? "{\"error\":\"Camera is stopping; please retry shortly\"}" : "{\"error\":\"Camera operation failed; check status\"}")));
 	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/recordings") == 0) {
 		reply_recordings(fd);
 	} else if ((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) &&
@@ -2052,7 +2115,7 @@ static void handle_client(int fd)
 			memcpy(name, path + 16, len);
 			name[len] = '\0';
 			int rc = start_clip(name, body);
-			http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : "{\"ok\":false}");
+			http_reply(fd, rc, "application/json", rc == 200 ? "{\"ok\":true}" : (g_recovery_required ? "{\"error\":\"Camera pipeline may be unsafe; reboot the device\"}" : (g_preview_stopping ? "{\"error\":\"Camera is stopping; please retry shortly\"}" : "{\"error\":\"Camera operation failed; check status\"}")));
 		} else {
 			http_reply(fd, 404, "application/json", "{\"error\":\"not found\"}");
 		}
@@ -2134,6 +2197,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (access(CAMERA_DIRTY_FILE, F_OK) == 0)
+		require_recovery();
 	log_info("listening on port %d", g_server_port);
 	while (!g_shutdown) {
 		fd_set read_fds;
@@ -2148,6 +2213,7 @@ int main(int argc, char **argv)
 
 		ready = select(server_fd + 1, &read_fds, NULL, NULL, &timeout);
 		poll_children();
+		check_preview_stop();
 		check_low_space_stop();
 		if (g_preview_pid > 0 && g_preview_last_request > 0 &&
 		    time(NULL) - g_preview_last_request >= PREVIEW_IDLE_TIMEOUT_SEC &&

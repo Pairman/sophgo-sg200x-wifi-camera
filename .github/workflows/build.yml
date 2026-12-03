@@ -12,5 +12,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Test preview lifecycle and JavaScript syntax
+        run: |
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-format-truncation tests/preview_lifecycle.c -o /tmp/preview-lifecycle
+          /tmp/preview-lifecycle
+          sed -n '/^<script>$/,/^<\/script>/p' web/index.html | sed '1d;$d' > /tmp/camera-ui.js
+          node --check /tmp/camera-ui.js
+
       - name: Build wifi-camera
         uses: ./.github/actions/build

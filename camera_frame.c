@@ -46,40 +46,53 @@ static bool g_mode_1440p;
 static unsigned g_preview_fps = 1;
 static volatile sig_atomic_t g_stop;
 
-static void cleanup(void)
+static bool cleanup(void)
 {
+	bool ok = true;
 	if (g_venc_fd_open) {
 		CVI_S32 ret = CVI_VENC_CloseFd(FRAME_VENC_CHN);
-		if (ret != CVI_SUCCESS)
+		if (ret != CVI_SUCCESS) {
+			ok = false;
 			CVI_TRACE_LOG(CVI_DBG_ERR, "CVI_VENC_CloseFd failed: %#x\n", ret);
+		}
 		g_venc_fd_open = false;
 		g_venc_fd = -1;
 	}
 
 	if (g_venc_receiving) {
 		CVI_S32 ret = CVI_VENC_StopRecvFrame(FRAME_VENC_CHN);
-		if (ret != CVI_SUCCESS)
+		if (ret != CVI_SUCCESS) {
+			ok = false;
 			CVI_TRACE_LOG(CVI_DBG_ERR, "CVI_VENC_StopRecvFrame failed: %#x\n", ret);
+		}
 		g_venc_receiving = false;
 	}
 
 	if (g_venc_created) {
 		CVI_S32 ret = CVI_VENC_ResetChn(FRAME_VENC_CHN);
-		if (ret != CVI_SUCCESS)
+		if (ret != CVI_SUCCESS) {
+			ok = false;
 			CVI_TRACE_LOG(CVI_DBG_ERR, "CVI_VENC_ResetChn failed: %#x\n", ret);
+		}
 		ret = CVI_VENC_DestroyChn(FRAME_VENC_CHN);
-		if (ret != CVI_SUCCESS)
+		if (ret != CVI_SUCCESS) {
+			ok = false;
 			CVI_TRACE_LOG(CVI_DBG_ERR, "CVI_VENC_DestroyChn failed: %#x\n", ret);
+		}
 		g_venc_created = false;
 	}
 
 	if (g_vi_started) {
 		CVI_S32 ret = SAMPLE_COMM_VI_DestroyIsp(&g_vi_config);
-		if (ret != CVI_SUCCESS)
+		if (ret != CVI_SUCCESS) {
+			ok = false;
 			CVI_TRACE_LOG(CVI_DBG_ERR, "SAMPLE_COMM_VI_DestroyIsp failed: %#x\n", ret);
+		}
 		ret = SAMPLE_COMM_VI_DestroyVi(&g_vi_config);
-		if (ret != CVI_SUCCESS)
+		if (ret != CVI_SUCCESS) {
+			ok = false;
 			CVI_TRACE_LOG(CVI_DBG_ERR, "SAMPLE_COMM_VI_DestroyVi failed: %#x\n", ret);
+		}
 		g_vi_started = false;
 	}
 
@@ -89,6 +102,7 @@ static void cleanup(void)
 	}
 
 	memset(&g_vi_config, 0, sizeof(g_vi_config));
+	return ok;
 }
 
 static void signal_handler(int signal_no, siginfo_t *siginfo, void *context)
@@ -558,7 +572,7 @@ int main(int argc, char **argv)
 	}
 
 	ret = preview ? capture_preview(output_path) : capture_frame_once(output_path);
-	cleanup();
+	bool cleaned = cleanup();
 
-	return ret == CVI_SUCCESS ? 0 : 1;
+	return ret == CVI_SUCCESS && cleaned ? 0 : 1;
 }
