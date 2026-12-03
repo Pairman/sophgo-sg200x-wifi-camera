@@ -11,10 +11,11 @@
 <header class="header"><h2>Wi-Fi Camera</h2><span id="state">Connecting…</span></header>
 <main class="main"><section class="stream-container"><canvas id="streamCanvas"></canvas><div id="loading" class="stream-loading">Preview starts when this page is visible</div><div class="status-overlay" id="resolutionLabel">720p, 1 fps</div></section>
 <aside class="controls-panel"><nav class="tabs"><button class="tab-btn active" data-tab="camera">Camera</button><button class="tab-btn" data-tab="recordings">Recordings</button></nav>
+<div class="group" id="errorBanner" role="alert" hidden><strong>Notice</strong><p id="errorText"></p><button id="dismissError" class="secondary" type="button">Dismiss</button></div>
 <section class="tab-pane active" id="camera"><div class="group"><h3>Image</h3><div class="row"><label for="resolution">Resolution</label><select id="resolution"><option value="720p">720p</option><option value="1440p">1440p</option></select><label for="previewFps">Preview rate</label><select id="previewFps"><option value="1">1 fps</option><option value="2">2 fps</option><option value="5">5 fps</option></select></div></div>
 <div class="group"><h3>Capture</h3><div class="row"><button id="capture">Take photo</button><button id="downloadFrame" class="secondary" type="button" disabled>Download preview</button></div></div>
 <div class="group"><h3>Video recording</h3><div class="row"><label><input id="audio" type="checkbox"> Record sound</label></div><button id="record">● Start recording</button><p class="muted">Sound recording is off by default.</p></div>
-<div class="group" id="errorBanner" role="alert" hidden><strong>Notice</strong><p id="errorText"></p><button id="dismissError" class="secondary" type="button">Dismiss</button></div><div class="group"><h3>Status</h3><div id="status" class="status-grid"><span>Loading…</span></div></div></section>
+<div class="group"><h3>Status</h3><div id="status" class="status-grid"><span>Loading…</span></div></div></section>
 <section class="tab-pane" id="recordings"><h3>Saved recordings</h3><ul id="files"></ul></section></aside></main>
 <script>
 const $=id=>document.getElementById(id);
