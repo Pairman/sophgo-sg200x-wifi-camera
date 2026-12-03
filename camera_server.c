@@ -340,7 +340,8 @@ static int init_log(void)
 
 	snprintf(link_path, sizeof(link_path), "%s/latest.log", LOG_DIR);
 	unlink(link_path);
-	symlink(rel, link_path);
+	if (symlink(rel, link_path) != 0)
+		log_msg("could not update latest log link: %s", strerror(errno));
 	log_info("server start");
 	return 0;
 }
